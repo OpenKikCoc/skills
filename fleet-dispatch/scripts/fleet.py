@@ -1829,7 +1829,101 @@ def cmd_watch(args):
     deliver_queued_steers(new)
     send_digest()
     woke = wake_coordinator() if args.wake else None
+    try:
+        reclaim_worktrees()
+    except (Fail, OSError) as e:  # housekeeping must never break the platform pass
+        print("reclaim: %s" % e, file=sys.stderr)
     out(args, {"new_events": new, "woke": woke}, "%d new event(s)" % len(new))
+    return 0
+
+
+# ---------------------------------------------------------------- reclaim
+
+def _busy_paths():
+    """cwd of every process we can see; None when /proc is unavailable (callers then keep everything)."""
+    if not os.path.isdir("/proc/self"):
+        return None
+    cwds = set()
+    for p in os.listdir("/proc"):
+        if p.isdigit():
+            try:
+                cwds.add(os.readlink("/proc/%s/cwd" % p))
+            except OSError:
+                pass
+    return cwds
+
+
+def _archivable(wt):
+    """Untracked and ignored files a worker left behind (HANDOFF.md, review.md, evidence), minus bytecode."""
+    r = run_git(wt, "ls-files", "--others", "-z")
+    if r.returncode:
+        raise Fail("git ls-files failed in %s" % wt)
+    files = [f for f in r.stdout.split("\0") if f and "__pycache__/" not in f and not f.endswith(".pyc")]
+    return files, sum(os.lstat(os.path.join(wt, f)).st_size for f in files)
+
+
+def reclaim_worktrees(dry=False):
+    """Remove the worktree of a code item that has been terminal (done/cancelled; never reverts) for
+    limits.reclaim_after_hours. The branch stays, so every commit stays reachable; the files git does not
+    track (HANDOFF.md is git-excluded, plus review.md and evidence) are copied to logs/worktrees/<slug>/
+    first. Kept, never forced: modified tracked files, a live session or process inside, an archive over
+    limits.reclaim_archive_cap_mb, a path outside FLEET_HOME/worktrees.
+    11-29: 53 worktrees / 15 GB had piled up because nothing ever removed one."""
+    lim = S.cfg["limits"]
+    hours = float(lim.get("reclaim_after_hours", 24))
+    cap = float(lim.get("reclaim_archive_cap_mb", 100)) * 1024 * 1024
+    root = os.path.join(S.home, "worktrees") + os.sep
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours)
+    busy, res = None, []
+    for it in q("SELECT * FROM items WHERE state IN ('done','cancelled') AND repo != '-'"):
+        upd = parse_ts(it["updated"])
+        if not upd or upd > cutoff:
+            continue
+        gens = q("SELECT * FROM generations WHERE item=?", it["id"])
+        for wt in sorted({g["worktree"] for g in gens if g["worktree"]}):
+            if not os.path.isdir(wt):
+                continue
+            why = None
+            if not os.path.realpath(wt).startswith(os.path.realpath(root)):
+                why = "outside %s" % root
+            elif any(g["pid"] and alive(g["pid"]) for g in gens):
+                why = "a session of this item is still alive"
+            elif [l for l in run_git(wt, "status", "--porcelain", "-uno").stdout.splitlines() if l.strip()]:
+                why = "modified tracked files"
+            else:
+                if busy is None:
+                    busy = _busy_paths()
+                rwt = os.path.realpath(wt)
+                if busy is None or any(c == rwt or c.startswith(rwt + os.sep) for c in busy):
+                    why = "a process is inside it" if busy is not None else "cannot see processes (no /proc)"
+            if not why:
+                files, size = _archivable(wt)
+                if size > cap:
+                    why = "untracked files are %.0f MB, over the archive cap" % (size / 1048576)
+            if why:
+                res.append({"item": it["id"], "worktree": wt, "action": "kept", "why": why})
+                continue
+            if dry:
+                res.append({"item": it["id"], "worktree": wt, "action": "would-remove", "archive": len(files)})
+                continue
+            dest = os.path.join(S.home, "logs", "worktrees", os.path.basename(wt))
+            for f in files:
+                d = os.path.join(dest, f)
+                os.makedirs(os.path.dirname(d), exist_ok=True)
+                shutil.copy2(os.path.join(wt, f), d, follow_symlinks=False)
+            r = run_git(it["repo"], "worktree", "remove", "--force", wt)
+            if r.returncode:
+                res.append({"item": it["id"], "worktree": wt, "action": "kept", "why": r.stderr.strip()[:200]})
+                continue
+            emit(it["id"], "worktree:reclaimed", path=wt, archived=len(files), archive=dest)
+            res.append({"item": it["id"], "worktree": wt, "action": "removed", "archive": dest})
+    return res
+
+
+def cmd_reclaim(args):
+    res = reclaim_worktrees(dry=args.dry_run)
+    out(args, {"results": res}, "\n".join("%s %-12s %s%s" % (r["item"], r["action"], r["worktree"],
+                                          " (%s)" % r["why"] if r.get("why") else "") for r in res) or "nothing to reclaim")
     return 0
 
 
@@ -2023,6 +2117,8 @@ def build_parser():
         A("kind", choices=["dispatch", "rework", "escalate", "other"]), A("--item"), A("--message"))
     cmd("watch", cmd_watch, "platform pass: emit events, deliver steers, wake coordinator",
         A("--once", action="store_true"), A("--wake", action="store_true"))
+    cmd("reclaim", cmd_reclaim, "remove worktrees of items terminal for reclaim_after_hours (archives untracked files)",
+        A("--dry-run", action="store_true"))
     cmd("ssh-gate", cmd_ssh_gate, "forced-command gate for the supervisor key")
     cmd("host-job", cmd_host_job, "host pull queue: open | pull | status", A("op", choices=["open", "pull", "status"]),
         A("item", nargs="?"), A("--host"), A("--argv"), A("--artifacts", default="[]"),

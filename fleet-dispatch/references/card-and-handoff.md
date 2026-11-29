@@ -84,6 +84,15 @@ changed.
 Binaries, reports, and logs cited as evidence must stay inside it; temporary
 directories are not evidence.
 
+Once an item has been terminal (`done` or `cancelled`) for
+`limits.reclaim_after_hours` (default 24), the platform's `watch` pass removes
+its worktree (`fleet.py reclaim --dry-run` shows what it would do). The branch
+stays, and every file git does not track (HANDOFF.md, review notes, evidence)
+is first copied to `<fleet_home>/logs/worktrees/<slug>/`. A worktree with
+modified tracked files, a live session or process inside, or untracked files
+over `limits.reclaim_archive_cap_mb` (default 100) is kept and left to the
+coordinator.
+
 ## States
 
 ```text

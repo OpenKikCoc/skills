@@ -16,7 +16,9 @@
     "steers_per_window": 2,
     "steer_window_minutes": 30,
     "stale_fraction_of_timebox": 0.5,
-    "supervisor_offline_after_minutes": 120
+    "supervisor_offline_after_minutes": 120,
+    "reclaim_after_hours": 24,
+    "reclaim_archive_cap_mb": 100
   },
   "notify": {
     "argv": ["sh", "-c", "cat >> ~/.agent-fleet/notifications.log"]

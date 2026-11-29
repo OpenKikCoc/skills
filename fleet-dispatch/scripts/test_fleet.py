@@ -1303,6 +1303,61 @@ class TestWatch(Base):
         self.assertEqual(os.path.getsize(sink), size)  # once per window
 
 
+class TestReclaim(Base):
+    def terminal(self, item="W-1", hours_ago=48, name=None):
+        self.launch(self.card(item, name=name))
+        self.assertEqual(self.run_cli("mark", item, "cancelled", "--human")[0], 0)
+        old = (fleet.dt.datetime.now(fleet.dt.timezone.utc) - fleet.dt.timedelta(hours=hours_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        db = sqlite3.connect(os.path.join(self.home, "fleet.db"))
+        db.execute("UPDATE items SET updated=? WHERE id=?", (old, item))
+        db.commit()
+        db.close()
+        return self.wt(item)
+
+    def test_removes_clean_terminal_worktree_and_archives_untracked(self):
+        wt = self.terminal()
+        with open(os.path.join(wt, "review.md"), "w") as f:
+            f.write("PASS\n")
+        os.makedirs(os.path.join(wt, "__pycache__"))
+        open(os.path.join(wt, "__pycache__", "x.pyc"), "w").close()
+        self.assertEqual(self.j("reclaim", "--dry-run")["results"][0]["action"], "would-remove")
+        self.assertTrue(os.path.isdir(wt))
+        res = self.j("reclaim")["results"]
+        self.assertEqual([r["action"] for r in res], ["removed"])
+        self.assertFalse(os.path.exists(wt))
+        arc = os.path.join(self.home, "logs", "worktrees", os.path.basename(wt))
+        self.assertTrue(os.path.exists(os.path.join(arc, "HANDOFF.md")))
+        self.assertEqual(open(os.path.join(arc, "review.md")).read(), "PASS\n")
+        self.assertFalse(os.path.exists(os.path.join(arc, "__pycache__")))
+        self.assertIn("refs/heads/fleet/w-1", self.git(self.repo, "show-ref"))  # branch kept
+        self.assertIn("worktree:reclaimed", self.kinds("W-1"))
+        self.assertEqual(self.j("reclaim")["results"], [])  # idempotent
+
+    def test_keeps_modified_recent_and_active(self):
+        wt = self.terminal()
+        with open(os.path.join(wt, "README"), "a") as f:
+            f.write("edit\n")
+        self.terminal("W-2", hours_ago=1, name="w2")
+        self.launch(self.card("W-3", name="w3"))  # in-progress: never a candidate
+        res = {r["item"]: r for r in self.j("reclaim")["results"]}
+        self.assertEqual(set(res), {"W-1"})
+        self.assertEqual((res["W-1"]["action"], res["W-1"]["why"]), ("kept", "modified tracked files"))
+        for i in ("W-1", "W-2", "W-3"):
+            self.assertTrue(os.path.isdir(self.wt(i)))
+
+    def test_keeps_when_a_process_is_inside(self):
+        wt = self.terminal()
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], cwd=wt)
+        self.addCleanup(p.kill)
+        res = self.j("reclaim")["results"]
+        self.assertEqual((res[0]["action"], res[0]["why"]), ("kept", "a process is inside it"))
+
+    def test_watch_runs_reclaim(self):
+        wt = self.terminal()
+        self.assertEqual(self.run_cli("watch", "--once")[0], 0)
+        self.assertFalse(os.path.exists(wt))
+
+
 class TestSshGate(Base):
     def gate(self, cmd):
         return self.run_cli("ssh-gate", env={"SSH_ORIGINAL_COMMAND": cmd})
