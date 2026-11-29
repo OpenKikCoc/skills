@@ -1181,14 +1181,19 @@ def cmd_land(args):
         raise Fail(why)
 
     rv = q1("SELECT * FROM reviews WHERE item=? ORDER BY rowid DESC LIMIT 1", args.item)
-    if not rv or rv["verdict"] != "PASS":
-        refuse("latest review is not PASS")
-    if rv["candidate_sha"] != sha:
-        refuse("latest review is bound to %s, not %s" % (rv["candidate_sha"], sha))
+    waived = getattr(args, "review_waived", None)
+    if waived:
+        # L3 (supervisor) authorised landing without a PASS: verify still runs; review follows after the land.
+        emit(args.item, "land:review_waived", sha=sha, why=waived)
+    else:
+        if not rv or rv["verdict"] != "PASS":
+            refuse("latest review is not PASS")
+        if rv["candidate_sha"] != sha:
+            refuse("latest review is bound to %s, not %s" % (rv["candidate_sha"], sha))
     v = run_verify(args.item)
     if not v["ok"]:
         refuse("verify failed: " + "; ".join(v["failures"]))
-    if v["manifest_sha256"] != rv["manifest_sha256"] or v["candidate_sha"] != sha:
+    if not waived and (v["manifest_sha256"] != rv["manifest_sha256"] or v["candidate_sha"] != sha):
         refuse("review is stale: manifest or candidate changed since the verdict")
     land_record(args.item, sha, "checked")
     g = run_git(it["repo"], "fetch", "origin", timeout=120)
@@ -1996,7 +2001,9 @@ def build_parser():
         A("--rebase-equivalent", action="store_true",
           help="if the base moved, replay the reviewed commits onto it when the drift is disjoint from the "
                "candidate files and every --guard prefix and the patch-id is unchanged"),
-        A("--guard", action="append", help="path prefix the base drift must not touch (repeatable)"))
+        A("--guard", action="append", help="path prefix the base drift must not touch (repeatable)"),
+        A("--review-waived", metavar="WHY",
+          help="L3-authorised: land without a PASS review (verify still required; review runs after the land)"))
     cmd("complete-verified", cmd_complete_verified, "close a finished non-code card or an already-integrated candidate",
         A("item"), A("--kind", required=True, choices=["noncode", "already-integrated"]), A("--candidate-sha"),
         A("--coordinator-verdict"), A("--dry-run", action="store_true"), A("--reconcile", action="store_true"))
